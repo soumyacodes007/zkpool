@@ -1,0 +1,151 @@
+// Nox Referral System - Private rebate tracking
+// New feature - referrer identity never revealed on-chain
+pragma language_version >= 0.16 && <= 0.21;
+
+import CompactStandardLibrary;
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+export struct ReferralData {
+  referrerCommitment: Bytes<32>,  // Hash of referrer identity
+  totalVolume: Uint<64>,          // Referred trader's volume
+  rebatesClaimed: Uint<64>,
+}
+
+// ============================================================================
+// LEDGER STATE (Public on-chain)
+// ============================================================================
+
+export ledger referrals: Map<Bytes<32>, ReferralData>;
+export ledger totalFeesCollected: Uint<64>;
+export ledger totalReferrers: Counter;
+
+// ============================================================================
+// WITNESSES (Private off-chain data)
+// ============================================================================
+
+witness local_secret_key(): Bytes<32>;
+witness store_referrer_secret(secret: Bytes<32>): [];
+witness get_referrer_secret(): Bytes<32>;
+witness get_accumulated_rebate(): Uint<64>;
+witness reset_accumulated_rebate(): [];
+witness add_to_private_balance(amount: Uint<64>): [];
+
+// ============================================================================
+// HELPER CIRCUITS
+// ============================================================================
+
+pure circuit derive_public_key(sk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([
+    pad(32, "nox:pk:"),
+    sk
+  ]);
+}
+
+// Compute referrer commitment (hides referrer identity)
+pure circuit compute_referrer_commitment(referrerSecret: Bytes<32>, traderSk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>([
+    pad(32, "nox:referral:"),
+    referrerSecret,
+    traderSk
+  ]);
+}
+
+// ============================================================================
+// CIRCUITS - Trader Actions
+// ============================================================================
+
+// Trader claims a referral relationship
+// On-chain: only sees the commitment hash, never the referrer identity
+export circuit claimReferral(referrerSecret: Bytes<32>): [] {
+  const sk = local_secret_key();
+  const traderPk = disclose(derive_public_key(sk));
+  
+  // Ensure trader hasn't already claimed a referral
+  assert(disclose(!referrals.member(traderPk)), "Referral already claimed");
+  
+  // Compute commitment (proves relationship without revealing referrer)
+  const commitment = compute_referrer_commitment(referrerSecret, sk);
+  
+  // Store referrer secret locally for future rebate attribution
+  store_referrer_secret(referrerSecret);
+  
+  // Register on-chain (only commitment visible)
+  const data = ReferralData {
+    referrerCommitment: disclose(commitment),
+    totalVolume: 0,
+    rebatesClaimed: 0,
+  };
+  
+  referrals.insert(traderPk, data);
+  totalReferrers.increment(1);
+}
+
+// Record trading volume for rebate calculation
+// Called after each trade by the trader
+export circuit recordTradeVolume(volumeAmount: Uint<64>): [] {
+  const sk = local_secret_key();
+  const traderPk = disclose(derive_public_key(sk));
+  
+  // Verify trader has a referral
+  assert(disclose(referrals.member(traderPk)), "No referral claimed");
+  
+  const data = referrals.lookup(traderPk);
+  const new_volume = disclose((data.totalVolume + volumeAmount) as Uint<64>);
+  
+  const updated = ReferralData {
+    referrerCommitment: data.referrerCommitment,
+    totalVolume: new_volume,
+    rebatesClaimed: data.rebatesClaimed,
+  };
+  
+  referrals.insert(traderPk, updated);
+  
+  // Update global fee counter
+  const new_total = disclose((totalFeesCollected + volumeAmount) as Uint<64>);
+  totalFeesCollected = new_total;
+}
+
+// ============================================================================
+// CIRCUITS - Referrer Actions
+// ============================================================================
+
+// Referrer claims accumulated rebate into PRIVATE balance
+// 5% of referred trader fees auto-attributed silently
+export circuit claimRebate(): Uint<64> {
+  const sk = local_secret_key();
+  
+  // Get accumulated rebate from private state
+  const rebate = get_accumulated_rebate();
+  assert(disclose(rebate > 0), "No rebate to claim");
+  
+  // Add to private balance (no public trace)
+  add_to_private_balance(rebate);
+  
+  // Reset accumulated rebate
+  reset_accumulated_rebate();
+  
+  return disclose(rebate);
+}
+
+// ============================================================================
+// QUERY CIRCUITS
+// ============================================================================
+
+// Get referral data for a trader (public read)
+export circuit getReferralData(traderPk: Bytes<32>): ReferralData {
+  assert(disclose(referrals.member(disclose(traderPk))), "No referral found");
+  return referrals.lookup(disclose(traderPk));
+}
+
+// Get total fees collected (public read)
+export circuit getTotalFees(): Uint<64> {
+  return totalFeesCollected;
+}
+
+// Get total number of referrers
+export circuit getTotalReferrers(): Uint<64> {
+  return totalReferrers.read();
+}

@@ -1,0 +1,361 @@
+// Nox Perpetuals - Privacy-preserving perpetual futures
+// Replaces: ClearingHouseV2.sol
+pragma language_version >= 0.16 && <= 0.21;
+
+import CompactStandardLibrary;
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+export enum PositionSide {
+  long,
+  short,
+}
+
+export struct Position {
+  owner: Bytes<32>,
+  market: Bytes<32>,           // Market identifier (e.g., "BTC-PERP")
+  side: PositionSide,
+  size: Uint<64>,              // Position size in base units
+  leverage: Uint<8>,           // 1-100x
+  entryPrice: Uint<64>,        // Price at entry (scaled by 1e8)
+  margin: Uint<64>,            // Collateral amount
+  liquidationPrice: Uint<64>,  // Auto-calculated liquidation threshold
+  timestamp: Uint<64>,
+}
+
+export struct OracleData {
+  price: Uint<64>,             // Current price (scaled by 1e8)
+  timestamp: Uint<64>,
+  signature: Bytes<64>,        // Pyth oracle signature
+}
+
+export struct MarketConfig {
+  maxLeverage: Uint<8>,
+  maintenanceMarginRate: Uint<16>,  // Basis points (e.g., 500 = 5%)
+  liquidationFeeRate: Uint<16>,     // Basis points
+  isActive: Boolean,
+}
+
+// ============================================================================
+// LEDGER STATE (Public on-chain)
+// ============================================================================
+
+export ledger positions: Map<Bytes<32>, Position>;
+export ledger positionCount: Counter;
+export ledger markets: Map<Bytes<32>, MarketConfig>;
+export ledger totalOpenInterest: Map<Bytes<32>, Uint<64>>;
+
+// ============================================================================
+// WITNESSES (Private off-chain data)
+// ============================================================================
+
+witness local_secret_key(): Bytes<32>;
+witness verify_oracle_signature(data: OracleData): Boolean;
+witness get_user_collateral(): Uint<64>;
+witness deduct_collateral(amount: Uint<64>): [];
+witness add_collateral(amount: Uint<64>): [];
+witness store_position(positionId: Bytes<32>, position: Position): [];
+witness get_position(positionId: Bytes<32>): Position;
+witness remove_position(positionId: Bytes<32>): [];
+
+// ============================================================================
+// HELPER CIRCUITS
+// ============================================================================
+
+pure circuit derive_public_key(sk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([
+    pad(32, "nox:pk:"),
+    sk
+  ]);
+}
+
+// Generate unique position ID
+pure circuit compute_position_id(owner: Bytes<32>, nonce: Uint<64>): Bytes<32> {
+  const nonce_field = nonce as Field;
+  const nonce_bytes = nonce_field as Bytes<32>;
+  
+  return persistentHash<Vector<3, Bytes<32>>>([
+    pad(32, "nox:position:"),
+    owner,
+    nonce_bytes
+  ]);
+}
+
+// Calculate liquidation price based on leverage and side
+pure circuit calculate_liquidation_price(
+  entryPrice: Uint<64>,
+  leverage: Uint<8>,
+  side: PositionSide,
+  maintenanceMarginRate: Uint<16>
+): Uint<64> {
+  // Liquidation happens when loss reaches (100% - maintenance margin) / leverage
+  // For long: liquidationPrice = entryPrice * (1 - (1 - maintenanceMargin) / leverage)
+  // For short: liquidationPrice = entryPrice * (1 + (1 - maintenanceMargin) / leverage)
+  
+  // Simplified calculation (scaled by 10000 for basis points)
+  const leverage_scaled = (leverage as Uint<64>) * 10000;
+  const maintenance_scaled = maintenanceMarginRate as Uint<64>;
+  
+  // liquidationDistance = (10000 - maintenance) / leverage
+  const distance = ((10000 - maintenance_scaled) * 10000) / leverage_scaled;
+  
+  if (disclose(side == PositionSide.long)) {
+    // Long: price drops
+    const liquidation = (entryPrice * (10000 - distance)) / 10000;
+    return liquidation as Uint<64>;
+  } else {
+    // Short: price rises
+    const liquidation = (entryPrice * (10000 + distance)) / 10000;
+    return liquidation as Uint<64>;
+  }
+}
+
+// Calculate PnL for a position
+pure circuit calculate_pnl(
+  position: Position,
+  currentPrice: Uint<64>
+): Uint<64> {
+  const size = position.size;
+  const entry = position.entryPrice;
+  
+  if (disclose(position.side == PositionSide.long)) {
+    // Long PnL: (currentPrice - entryPrice) * size / entryPrice
+    if (disclose(currentPrice >= entry)) {
+      const profit = ((currentPrice - entry) * size) / entry;
+      return profit as Uint<64>;
+    } else {
+      // Loss (return 0, actual loss handled separately)
+      return 0;
+    }
+  } else {
+    // Short PnL: (entryPrice - currentPrice) * size / entryPrice
+    if (disclose(entry >= currentPrice)) {
+      const profit = ((entry - currentPrice) * size) / entry;
+      return profit as Uint<64>;
+    } else {
+      return 0;
+    }
+  }
+}
+
+// Check if position should be liquidated
+pure circuit should_liquidate(
+  position: Position,
+  currentPrice: Uint<64>
+): Boolean {
+  if (disclose(position.side == PositionSide.long)) {
+    // Long liquidates when price drops below liquidation price
+    return disclose(currentPrice <= position.liquidationPrice);
+  } else {
+    // Short liquidates when price rises above liquidation price
+    return disclose(currentPrice >= position.liquidationPrice);
+  }
+}
+
+// ============================================================================
+// CIRCUITS - Market Management
+// ============================================================================
+
+// Initialize a new market (admin only)
+export circuit initializeMarket(
+  marketId: Bytes<32>,
+  maxLeverage: Uint<8>,
+  maintenanceMarginRate: Uint<16>,
+  liquidationFeeRate: Uint<16>
+): [] {
+  assert(disclose(maxLeverage > 0), "Invalid leverage");
+  assert(disclose(maxLeverage <= 100), "Leverage too high");
+  assert(disclose(maintenanceMarginRate > 0), "Invalid margin rate");
+  assert(disclose(maintenanceMarginRate < 10000), "Margin rate too high");
+  
+  const config = MarketConfig {
+    maxLeverage: maxLeverage,
+    maintenanceMarginRate: maintenanceMarginRate,
+    liquidationFeeRate: liquidationFeeRate,
+    isActive: true,
+  };
+  
+  markets.insert(disclose(marketId), config);
+  totalOpenInterest.insertDefault(disclose(marketId));
+}
+
+// ============================================================================
+// CIRCUITS - Position Management
+// ============================================================================
+
+// Open a new position
+export circuit openPosition(
+  market: Bytes<32>,
+  side: PositionSide,
+  size: Uint<64>,
+  leverage: Uint<8>,
+  oracleData: OracleData
+): Bytes<32> {
+  // Verify market exists and is active
+  assert(disclose(markets.member(disclose(market))), "Market not found");
+  const marketConfig = markets.lookup(disclose(market));
+  assert(disclose(marketConfig.isActive), "Market not active");
+  
+  // Verify leverage is within limits
+  assert(disclose(leverage > 0), "Invalid leverage");
+  assert(disclose(leverage <= marketConfig.maxLeverage), "Leverage exceeds max");
+  
+  // Verify oracle data
+  const oracleValid = verify_oracle_signature(oracleData);
+  assert(disclose(oracleValid), "Invalid oracle signature");
+  
+  // Calculate required margin
+  const notionalValue = (size * oracleData.price) / 100000000;  // Divide by 1e8 for price scaling
+  const requiredMargin = notionalValue / (leverage as Uint<64>);
+  
+  // Check user has sufficient collateral
+  const userCollateral = get_user_collateral();
+  assert(disclose(userCollateral >= requiredMargin), "Insufficient collateral");
+  
+  // Deduct margin from user's collateral
+  deduct_collateral(requiredMargin);
+  
+  // Calculate liquidation price
+  const liquidationPrice = calculate_liquidation_price(
+    oracleData.price,
+    leverage,
+    side,
+    marketConfig.maintenanceMarginRate
+  );
+  
+  // Create position
+  const sk = local_secret_key();
+  const owner = disclose(derive_public_key(sk));
+  const nonce = positionCount.read();
+  const positionId = disclose(compute_position_id(owner, nonce));
+  
+  const position = Position {
+    owner: owner,
+    market: disclose(market),
+    side: side,
+    size: size,
+    leverage: leverage,
+    entryPrice: oracleData.price,
+    margin: requiredMargin as Uint<64>,
+    liquidationPrice: liquidationPrice,
+    timestamp: oracleData.timestamp,
+  };
+  
+  // Store position
+  positions.insert(positionId, position);
+  positionCount.increment(1);
+  
+  // Store in private state for quick access
+  store_position(positionId, position);
+  
+  // Update open interest
+  const currentOI = totalOpenInterest.lookup(disclose(market));
+  const newOI = (currentOI + size) as Uint<64>;
+  totalOpenInterest.insert(disclose(market), newOI);
+  
+  return positionId;
+}
+
+// Close an existing position
+export circuit closePosition(
+  positionId: Bytes<32>,
+  oracleData: OracleData
+): Uint<64> {
+  // Verify position exists
+  assert(disclose(positions.member(disclose(positionId))), "Position not found");
+  const position = positions.lookup(disclose(positionId));
+  
+  // Verify ownership
+  const sk = local_secret_key();
+  const caller = disclose(derive_public_key(sk));
+  assert(disclose(caller == position.owner), "Not position owner");
+  
+  // Verify oracle data
+  const oracleValid = verify_oracle_signature(oracleData);
+  assert(disclose(oracleValid), "Invalid oracle signature");
+  
+  // Calculate PnL
+  const pnl = calculate_pnl(position, oracleData.price);
+  
+  // Return margin + PnL to user
+  const returnAmount = (position.margin + pnl) as Uint<64>;
+  add_collateral(returnAmount);
+  
+  // Remove position
+  positions.remove(disclose(positionId));
+  remove_position(positionId);
+  
+  // Update open interest
+  const currentOI = totalOpenInterest.lookup(disclose(position.market));
+  const newOI = (currentOI - position.size) as Uint<64>;
+  totalOpenInterest.insert(disclose(position.market), newOI);
+  
+  return pnl;
+}
+
+// Liquidate an underwater position
+export circuit liquidate(
+  positionId: Bytes<32>,
+  oracleData: OracleData
+): Uint<64> {
+  // Verify position exists
+  assert(disclose(positions.member(disclose(positionId))), "Position not found");
+  const position = positions.lookup(disclose(positionId));
+  
+  // Verify oracle data
+  const oracleValid = verify_oracle_signature(oracleData);
+  assert(disclose(oracleValid), "Invalid oracle signature");
+  
+  // Check if position should be liquidated
+  const shouldLiq = should_liquidate(position, oracleData.price);
+  assert(disclose(shouldLiq), "Position not liquidatable");
+  
+  // Get market config for liquidation fee
+  const marketConfig = markets.lookup(disclose(position.market));
+  
+  // Calculate liquidation fee (paid to liquidator)
+  const liquidationFee = (position.margin * (marketConfig.liquidationFeeRate as Uint<64>)) / 10000;
+  
+  // Liquidator gets the fee
+  const sk = local_secret_key();
+  add_collateral(liquidationFee as Uint<64>);
+  
+  // Remove position
+  positions.remove(disclose(positionId));
+  
+  // Update open interest
+  const currentOI = totalOpenInterest.lookup(disclose(position.market));
+  const newOI = (currentOI - position.size) as Uint<64>;
+  totalOpenInterest.insert(disclose(position.market), newOI);
+  
+  return liquidationFee as Uint<64>;
+}
+
+// ============================================================================
+// QUERY CIRCUITS
+// ============================================================================
+
+// Get position details
+export circuit getPosition(positionId: Bytes<32>): Position {
+  assert(disclose(positions.member(disclose(positionId))), "Position not found");
+  return positions.lookup(disclose(positionId));
+}
+
+// Get market configuration
+export circuit getMarketConfig(marketId: Bytes<32>): MarketConfig {
+  assert(disclose(markets.member(disclose(marketId))), "Market not found");
+  return markets.lookup(disclose(marketId));
+}
+
+// Get total open interest for a market
+export circuit getOpenInterest(marketId: Bytes<32>): Uint<64> {
+  assert(disclose(totalOpenInterest.member(disclose(marketId))), "Market not found");
+  return totalOpenInterest.lookup(disclose(marketId));
+}
+
+// Get total number of positions
+export circuit getPositionCount(): Uint<64> {
+  return positionCount.read();
+}

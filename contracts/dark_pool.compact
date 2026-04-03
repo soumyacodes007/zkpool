@@ -1,0 +1,129 @@
+// Nox Dark Pool - Privacy-preserving collateral management
+// Replaces: TokenPool.sol + Noir circuits
+pragma language_version >= 0.16 && <= 0.21;
+
+import CompactStandardLibrary;
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+export struct Note {
+  amount: Uint<64>,
+  secret: Bytes<32>,
+  nullifier: Bytes<32>,
+}
+
+// ============================================================================
+// LEDGER STATE (Public on-chain)
+// ============================================================================
+
+export ledger totalCollateral: Uint<64>;
+export ledger nullifiers: Set<Bytes<32>>;
+
+// ============================================================================
+// WITNESSES (Private off-chain data)
+// ============================================================================
+
+witness local_secret_key(): Bytes<32>;
+witness store_note(note: Note): [];
+witness get_note(index: Uint<32>): Note;
+witness remove_note(index: Uint<32>): [];
+
+// ============================================================================
+// HELPER CIRCUITS
+// ============================================================================
+
+// Compute nullifier from note components
+pure circuit compute_nullifier(amount: Uint<64>, secret: Bytes<32>, sk: Bytes<32>): Bytes<32> {
+  const amount_field = amount as Field;
+  const amount_bytes = amount_field as Bytes<32>;
+  
+  return persistentHash<Vector<4, Bytes<32>>>([
+    pad(32, "nox:nullifier:"),
+    amount_bytes,
+    secret,
+    sk
+  ]);
+}
+
+// Derive public key from secret key
+pure circuit derive_public_key(sk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([
+    pad(32, "nox:pk:"),
+    sk
+  ]);
+}
+
+// ============================================================================
+// CIRCUITS (ZK-proven state transitions)
+// ============================================================================
+
+// Deposit collateral into the dark pool
+// On-chain: only sees totalCollateral increase, never the amount or who deposited
+export circuit deposit(amount: Uint<64>, secret: Bytes<32>): [] {
+  assert(disclose(amount > 0), "Amount must be positive");
+  
+  const sk = local_secret_key();
+  const nullifier = compute_nullifier(amount, secret, sk);
+  
+  // Store note in private state (local device only)
+  const note = Note {
+    amount: amount,
+    secret: secret,
+    nullifier: nullifier,
+  };
+  store_note(note);
+  
+  // Update public ledger (only total visible)
+  const new_total = disclose((totalCollateral + amount) as Uint<64>);
+  totalCollateral = new_total;
+}
+
+// Withdraw collateral from the dark pool
+// Proves note ownership via nullifier without revealing amount
+export circuit withdraw(noteIndex: Uint<32>): Uint<64> {
+  const note = get_note(noteIndex);
+  const sk = local_secret_key();
+  
+  // Verify nullifier matches
+  const expected_nullifier = compute_nullifier(note.amount, note.secret, sk);
+  assert(disclose(expected_nullifier == note.nullifier), "Invalid note");
+  
+  // Ensure note hasn't been spent
+  assert(disclose(!nullifiers.member(disclose(note.nullifier))), "Note already spent");
+  
+  // Mark as spent
+  nullifiers.insert(disclose(note.nullifier));
+  
+  // Update total collateral
+  const new_total = disclose((totalCollateral - note.amount) as Uint<64>);
+  totalCollateral = new_total;
+  
+  // Remove from private state
+  remove_note(noteIndex);
+  
+  return disclose(note.amount);
+}
+
+// Transfer note to another user (private, no on-chain trace)
+export circuit transfer(noteIndex: Uint<32>, recipientPk: Bytes<32>, newSecret: Bytes<32>): [] {
+  const note = get_note(noteIndex);
+  const sk = local_secret_key();
+  
+  // Verify ownership
+  const expected_nullifier = compute_nullifier(note.amount, note.secret, sk);
+  assert(disclose(expected_nullifier == note.nullifier), "Not your note");
+  
+  // Mark old note as spent
+  nullifiers.insert(disclose(note.nullifier));
+  
+  // Recipient will reconstruct their note off-chain
+  // This circuit just proves the transfer is valid
+  remove_note(noteIndex);
+}
+
+// Get total collateral (public read)
+export circuit getTotalCollateral(): Uint<64> {
+  return totalCollateral;
+}

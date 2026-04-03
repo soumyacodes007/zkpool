@@ -1,0 +1,189 @@
+// Nox Copy Trading - Privacy-native social trading
+// New feature - no equivalent in old stack
+pragma language_version >= 0.16 && <= 0.21;
+
+import CompactStandardLibrary;
+
+// ============================================================================
+// TYPES
+// ============================================================================
+
+export struct TraderStats {
+  winRate: Uint<32>,           // Percentage (0-10000 for 2 decimals)
+  subscriberCount: Uint<32>,
+  subscriptionFee: Uint<64>,
+  totalTrades: Uint<32>,
+}
+
+export struct EncryptedAction {
+  leader: Bytes<32>,
+  encryptedPayload: Bytes<256>,  // Encrypted trade signal
+  timestamp: Uint<64>,
+}
+
+// ============================================================================
+// LEDGER STATE (Public on-chain)
+// ============================================================================
+
+export ledger leaderboard: Map<Bytes<32>, TraderStats>;
+export ledger publishedActions: Map<Uint<64>, EncryptedAction>;
+export ledger actionCount: Counter;
+
+// ============================================================================
+// WITNESSES (Private off-chain data)
+// ============================================================================
+
+witness local_secret_key(): Bytes<32>;
+witness get_private_pnl(): Uint<64>;
+witness store_subscription_key(leaderPk: Bytes<32>, key: Bytes<32>): [];
+witness get_subscription_key(leaderPk: Bytes<32>): Bytes<32>;
+witness get_private_balance(): Uint<64>;
+witness deduct_from_balance(amount: Uint<64>): [];
+witness get_block_timestamp(): Uint<64>;
+
+// ============================================================================
+// HELPER CIRCUITS
+// ============================================================================
+
+pure circuit derive_public_key(sk: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<2, Bytes<32>>>([
+    pad(32, "nox:pk:"),
+    sk
+  ]);
+}
+
+// ============================================================================
+// CIRCUITS - Leader Actions
+// ============================================================================
+
+// Register as a lead trader
+// ZK proves PnL > 0 without revealing actual balance
+export circuit registerAsLeader(subscriptionFee: Uint<64>, minPnl: Uint<64>): [] {
+  assert(disclose(subscriptionFee > 0), "Fee must be positive");
+  
+  const sk = local_secret_key();
+  const pk = disclose(derive_public_key(sk));
+  
+  // ZK proof: PnL check happens locally, blockchain only sees the proof
+  const pnl = get_private_pnl();
+  assert(disclose(pnl >= minPnl), "Insufficient PnL to register");
+  
+  // Register on leaderboard
+  const stats = TraderStats {
+    winRate: 0,
+    subscriberCount: 0,
+    subscriptionFee: disclose(subscriptionFee),
+    totalTrades: 0,
+  };
+  
+  leaderboard.insert(pk, stats);
+}
+
+// Publish encrypted trade signal directly on-chain
+// No IPFS, no Lighthouse - payload is the encrypted bytes
+export circuit publishTradeAction(encryptedPayload: Bytes<256>): [] {
+  const sk = local_secret_key();
+  const pk = disclose(derive_public_key(sk));
+  
+  // Verify caller is registered leader
+  assert(disclose(leaderboard.member(pk)), "Not a registered leader");
+  
+  // Get current timestamp (witness provides block time)
+  const timestamp = get_block_timestamp();
+  
+  // Get next action ID
+  const actionId = actionCount.read();
+  
+  // Publish encrypted action on-chain
+  const action = EncryptedAction {
+    leader: pk,
+    encryptedPayload: disclose(encryptedPayload),
+    timestamp: disclose(timestamp),
+  };
+  
+  publishedActions.insert(disclose(actionId), action);
+  actionCount.increment(1);
+  
+  // Update stats
+  const stats = leaderboard.lookup(pk);
+  const updated = TraderStats {
+    winRate: stats.winRate,
+    subscriberCount: stats.subscriberCount,
+    subscriptionFee: stats.subscriptionFee,
+    totalTrades: disclose((stats.totalTrades + 1) as Uint<32>),
+  };
+  leaderboard.insert(pk, updated);
+}
+
+// Update win rate after trade closes (called by leader)
+export circuit updateWinRate(newWinRate: Uint<32>): [] {
+  assert(disclose(newWinRate <= 10000), "Win rate must be <= 100%");
+  
+  const sk = local_secret_key();
+  const pk = disclose(derive_public_key(sk));
+  
+  assert(disclose(leaderboard.member(pk)), "Not a registered leader");
+  
+  const stats = leaderboard.lookup(pk);
+  const updated = TraderStats {
+    winRate: disclose(newWinRate),
+    subscriberCount: stats.subscriberCount,
+    subscriptionFee: stats.subscriptionFee,
+    totalTrades: stats.totalTrades,
+  };
+  
+  leaderboard.insert(pk, updated);
+}
+
+// ============================================================================
+// CIRCUITS - Follower Actions
+// ============================================================================
+
+// Subscribe to a lead trader
+// Subscription key stored in LOCAL private state (levelPrivateStateProvider)
+export circuit subscribe(leaderPubKey: Bytes<32>, subscriptionKey: Bytes<32>): [] {
+  // Verify leader exists
+  assert(disclose(leaderboard.member(disclose(leaderPubKey))), "Leader not found");
+  
+  const stats = leaderboard.lookup(disclose(leaderPubKey));
+  const fee = stats.subscriptionFee;
+  
+  // Deduct fee from private balance (witness handles the accounting)
+  const balance = get_private_balance();
+  assert(disclose(balance >= fee), "Insufficient balance");
+  deduct_from_balance(fee);
+  
+  // Store subscription key in private state (never hits chain)
+  store_subscription_key(disclose(leaderPubKey), subscriptionKey);
+  
+  // Update leader's subscriber count
+  const updated = TraderStats {
+    winRate: stats.winRate,
+    subscriberCount: disclose((stats.subscriberCount + 1) as Uint<32>),
+    subscriptionFee: stats.subscriptionFee,
+    totalTrades: stats.totalTrades,
+  };
+  
+  leaderboard.insert(disclose(leaderPubKey), updated);
+}
+
+// ============================================================================
+// QUERY CIRCUITS
+// ============================================================================
+
+// Get leader stats (public read)
+export circuit getLeaderStats(leaderPk: Bytes<32>): TraderStats {
+  assert(disclose(leaderboard.member(disclose(leaderPk))), "Leader not found");
+  return leaderboard.lookup(disclose(leaderPk));
+}
+
+// Get total number of published actions
+export circuit getActionCount(): Uint<64> {
+  return actionCount.read();
+}
+
+// Get a specific action by ID
+export circuit getAction(actionId: Uint<64>): EncryptedAction {
+  assert(disclose(publishedActions.member(disclose(actionId))), "Action not found");
+  return publishedActions.lookup(disclose(actionId));
+}
