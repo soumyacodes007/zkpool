@@ -84,61 +84,20 @@ pure circuit compute_position_id(owner: Bytes<32>, nonce: Uint<64>): Bytes<32> {
 }
 
 // Calculate liquidation price based on leverage and side
-pure circuit calculate_liquidation_price(
+// Note: Complex division done off-chain via witness
+witness calculate_liquidation_price_offchain(
   entryPrice: Uint<64>,
   leverage: Uint<8>,
   side: PositionSide,
   maintenanceMarginRate: Uint<16>
-): Uint<64> {
-  // Liquidation happens when loss reaches (100% - maintenance margin) / leverage
-  // For long: liquidationPrice = entryPrice * (1 - (1 - maintenanceMargin) / leverage)
-  // For short: liquidationPrice = entryPrice * (1 + (1 - maintenanceMargin) / leverage)
-  
-  // Simplified calculation (scaled by 10000 for basis points)
-  const leverage_scaled = (leverage as Uint<64>) * 10000;
-  const maintenance_scaled = maintenanceMarginRate as Uint<64>;
-  
-  // liquidationDistance = (10000 - maintenance) / leverage
-  const distance = ((10000 - maintenance_scaled) * 10000) / leverage_scaled;
-  
-  if (disclose(side == PositionSide.long)) {
-    // Long: price drops
-    const liquidation = (entryPrice * (10000 - distance)) / 10000;
-    return liquidation as Uint<64>;
-  } else {
-    // Short: price rises
-    const liquidation = (entryPrice * (10000 + distance)) / 10000;
-    return liquidation as Uint<64>;
-  }
-}
+): Uint<64>;
 
 // Calculate PnL for a position
-pure circuit calculate_pnl(
+// Note: Division done off-chain via witness
+witness calculate_pnl_offchain(
   position: Position,
   currentPrice: Uint<64>
-): Uint<64> {
-  const size = position.size;
-  const entry = position.entryPrice;
-  
-  if (disclose(position.side == PositionSide.long)) {
-    // Long PnL: (currentPrice - entryPrice) * size / entryPrice
-    if (disclose(currentPrice >= entry)) {
-      const profit = ((currentPrice - entry) * size) / entry;
-      return profit as Uint<64>;
-    } else {
-      // Loss (return 0, actual loss handled separately)
-      return 0;
-    }
-  } else {
-    // Short PnL: (entryPrice - currentPrice) * size / entryPrice
-    if (disclose(entry >= currentPrice)) {
-      const profit = ((entry - currentPrice) * size) / entry;
-      return profit as Uint<64>;
-    } else {
-      return 0;
-    }
-  }
-}
+): Uint<64>;
 
 // Check if position should be liquidated
 pure circuit should_liquidate(
